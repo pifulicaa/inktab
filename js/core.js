@@ -337,6 +337,25 @@ async function tifxyzFromUrl(base) {
   return tifxyz(files);
 }
 
+const trees = {};
+/** Turn pasted links into mesh folders. A GitHub link to a folder (or a whole repository) stands for every tifxyz folder below it. */
+async function findMeshes(text) {
+  const out = [];
+  for (const link of text.split(/[\s,]+/).filter(Boolean)) {
+    if (!/^https?:\/\/[^/]+\//.test(link)) throw Error(`“${link.slice(0, 60)}” is not a link to a folder.`);
+    const u = new URL(link), p = u.pathname.split('/').filter(Boolean).map(decodeURIComponent); let q = null;
+    if (/^(www\.)?github\.com$/.test(u.hostname) && p.length >= 2) q = { repo: p[0] + '/' + p[1].replace(/\.git$/, ''), ref: /^(tree|blob|raw)$/.test(p[2]) ? p[3] : 'HEAD', path: p.slice(4) };
+    else if (u.hostname === 'raw.githubusercontent.com' && p.length >= 3) q = p.slice(2, 4).join('/') === 'refs/heads' ? { repo: p[0] + '/' + p[1], ref: p[4], path: p.slice(5) } : { repo: p[0] + '/' + p[1], ref: p[2], path: p.slice(3) };
+    if (!q) { out.push(link.replace(/\/+$/, '')); continue; }
+    if (/^([xyz]\.tif|meta\.json)$/.test(q.path.at(-1))) q.path.pop();
+    const raw = d => `https://raw.githubusercontent.com/${q.repo}/${q.ref}/${d.split('/').map(encodeURIComponent).join('/')}`, dir = q.path.join('/');
+    const t = await (trees[q.repo + q.ref] ??= fetch(`https://api.github.com/repos/${q.repo}/git/trees/${q.ref}?recursive=1`).then(r => r.ok ? r.json() : null).catch(() => null));
+    const found = (t?.tree || []).filter(x => x.path.endsWith('/x.tif')).map(x => x.path.slice(0, -6)).filter(d => !dir || d === dir || d.startsWith(dir + '/')).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    if (found.length) out.push(...found.map(raw)); else if (dir) out.push(raw(dir)); else throw Error(`No tifxyz folders found in ${q.repo}.`);
+  }
+  return [...new Set(out)];
+}
+
 /* ---------- models: strip int8 QDQ nodes in memory so plain float convolutions run on WebGPU ---------- */
 function toFloatGraph(buf) {
   const u = new Uint8Array(buf), td = new TextDecoder(), te = new TextEncoder();
@@ -476,5 +495,5 @@ function fitAxis(rows) {
 /** One-sided binomial tail P(X >= k | n, 1/2). */
 function binomTail(k, n) { let lf = [0]; for (let i = 1; i <= n; i++) lf[i] = lf[i - 1] + Math.log(i); let p = 0; for (let i = k; i <= n; i++) p += Math.exp(lf[n] - lf[i] - lf[n - i] - n * Math.LN2); return Math.min(1, p); }
 
-window.InkCore = { Volume, Sheet, Atlas, readTiff, tifxyz, tifxyzFromUrl, detect, finish, agreement, loadModel, published, fitAxis, binomTail, list, stats, MODELS, HOSTS, TILE, _toFloatGraph: toFloatGraph, _normalise: normalise };
+window.InkCore = { Volume, Sheet, Atlas, readTiff, tifxyz, tifxyzFromUrl, findMeshes, detect, finish, agreement, loadModel, published, fitAxis, binomTail, list, stats, MODELS, HOSTS, TILE, _toFloatGraph: toFloatGraph, _normalise: normalise };
 })();

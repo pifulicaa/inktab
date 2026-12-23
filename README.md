@@ -46,12 +46,16 @@ You can repeat this yourself. Choose *Published segments*, pick one and press *F
 2. Choose where the sheets come from:
    - **ATLAS-15k patches**: 14,678 traced patches on 28 scrolls. Single patches are read out of the 8.6 GB dataset with range requests.
    - **Published segments**: segments in the bucket with a mesh on a 7–11 µm scan that has a compressed copy, listed live.
-   - **tifxyz from a URL**: any public folder with `x.tif`, `y.tif`, `z.tif` and `meta.json`, for example on GitHub.
+   - **tifxyz from links**: any public folder with `x.tif`, `y.tif`, `z.tif` and `meta.json`. Paste one link per line to read many meshes in a row, or paste a GitHub folder and every tifxyz mesh inside it is read.
    - **tifxyz from my computer**: select the same four files. They are not uploaded anywhere.
 3. Press **Find ink**. Maps fill in tile by tile, and you can stop at any time.
-4. **Save ink map (PNG)** writes one pixel per voxel on the mesh grid. **Save scores (CSV)** lists every patch.
+4. **Save ink map (PNG)** writes one pixel per voxel on the mesh grid. **Save scores (CSV)** lists every sheet.
 
-To repeat the picture above, choose *tifxyz from a URL*, pick Reader V3 and paste:
+### Reading a whole folder of meshes
+
+Paste a GitHub folder, for example `https://github.com/pscamillo/vesuvius-eligible-meshes/tree/main/meshes/PHerc0211`. InkTab reads the meshes one after another, keeps each full-size ink map as a PNG link, skips meshes that fail, and at the end sorts them by how one-sided the ink is. Keep the tab in front: browsers slow down hidden tabs.
+
+To repeat the picture above, choose *tifxyz from links*, pick Reader V3 and paste:
 
 ```
 https://raw.githubusercontent.com/l-pommeret/PHerc0358-first-letters/main/submissions/03_2026-11-11_X5/PHerc0358_siteB_X5.tifxyz
