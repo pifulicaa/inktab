@@ -96,14 +96,28 @@ class Volume {
     if (c?.name !== 'sharding_indexed' || meta.chunk_grid.configuration.chunk_shape[0] !== 1024 || c.configuration.chunk_shape[0] !== 64)
       throw Error('Unexpected volume layout');
     const v = new Volume(dir, meta.shape);
-    v.name = dir.split('/')[2]; v.um = parseFloat(v.name.match(/-([\d.]+)um/)?.[1] || '9');
+    v.name = dir.split('/')[2]; v.um = parseFloat(v.name.match(/-([\d.]+)um/)?.[1] || '9'); v.scroll = scroll; v.id = v.name.match(/^\d+/)?.[0];
     return v;
   }
   shard(s) {
     if (!this.index.has(s)) this.index.set(s, range(`${this.prefix}0/c/${s}`, 'bytes=-65540').then(b => b && new DataView(b.buffer, b.byteOffset, b.length)));
     return this.index.get(s);
   }
-  // returns a promise of Uint8Array(64^3) or null for empty space
+  /** Bytes [a, a+n) of a shard. Reads asked for within a few ms are sorted, and neighbours less than 32 KB apart share one request. */
+  read(s, a, n) {
+    return new Promise((ok, no) => {
+      this.queue ??= new Map(); let q = this.queue.get(s);
+      if (!q) { this.queue.set(s, q = []); setTimeout(() => { this.queue.delete(s); this.flush(s, q); }, 4); }
+      q.push({ a, e: a + n, ok, no });
+    });
+  }
+  flush(s, q) {
+    q.sort((x, y) => x.a - y.a); let run = [], end = 0;
+    const send = g => { const a = g[0].a, e = Math.max(...g.map(x => x.e)); range(`${this.prefix}0/c/${s}`, `bytes=${a}-${e - 1}`).then(b => { for (const x of g) x.ok(b && b.subarray(x.a - a, x.e - a)); }, err => { for (const x of g) x.no(err); }); };
+    for (const x of q) { if (run.length && (x.a - end > 32768 || x.e - run[0].a > 2e6)) { send(run); run = []; } run.push(x); end = run.length > 1 ? Math.max(end, x.e) : x.e; }
+    send(run);
+  }
+  // returns a promise of Uint8Array(64^3), or null for empty space
   chunk(z, y, x) {
     const k = ((z * 4096) + y) * 4096 + x;
     let c = this.chunks.get(k);
@@ -116,7 +130,7 @@ class Volume {
       const i = ((z & 15) * 256 + (y & 15) * 16 + (x & 15)) * 16, off = ix.getBigUint64(i, true);
       if (off === 0xffffffffffffffffn) return c.v = null;
       const a = Number(off), n = Number(ix.getBigUint64(i + 8, true));
-      const [dec, b] = await Promise.all([getDecoder(), range(`${this.prefix}0/c/${s}`, `bytes=${a}-${a + n - 1}`)]);
+      const [dec, b] = await Promise.all([getDecoder(), this.read(s, a, n)]);
       return c.v = b ? dec(b) : null;
     })();
     c.p.catch(() => this.chunks.delete(k));
@@ -194,6 +208,8 @@ class Sheet {
           + c * ((1 - b) * ((1 - a) * at(Z + 1, Y, X) + a * at(Z + 1, Y, X + 1)) + b * ((1 - a) * at(Z + 1, Y + 1, X) + a * at(Z + 1, Y + 1, X + 1))));
       }
     }
+    // outside the scanned volume the CT is exactly 0; models paint false ink along that border, so drop those pixels
+    for (let i = 0; i < S * S; i++) if (mask[i]) { let d = 0; while (d < D && !vol[d * S * S + i]) d++; if (d === D) { mask[i] = 0; n--; } }
     return { vol, mask, n };
   }
 }
@@ -260,11 +276,59 @@ class Atlas {
     return new Sheet(r.id, ...cols, r.w, r.h, 2);
   }
 }
+/** Single-band TIFF reader: strips or tiles; no compression, LZW or Deflate; predictors 1-3. Returns {w, h, data: Float32Array}. */
+function lzw(src, size) {
+  const out = new Uint8Array(size), from = new Int32Array(4097), len = new Int32Array(4097); let n = 0, bit = 0, bits = 9, next = 258, prev = -1, at = 0;
+  const end = src.length * 8;
+  while (bit + bits <= end && n < size) {
+    const o = bit >> 3, code = (((src[o] << 16) | ((src[o + 1] || 0) << 8) | (src[o + 2] || 0)) >> (24 - bits - (bit & 7))) & ((1 << bits) - 1); bit += bits;
+    if (code === 257) break;
+    if (code === 256) { bits = 9; next = 258; prev = -1; continue; }
+    const start = n; let f, l;
+    if (code < 256) { out[n++] = code; }
+    else {
+      if (code < next) { f = from[code]; l = len[code]; } else if (code === next && prev >= 0) { f = at; l = prev + 1; } else throw Error('Damaged LZW data in TIFF');
+      for (let i = 0; i < l && n < size; i++) out[n++] = out[f + i];
+    }
+    if (prev >= 0 && next < 4096) { from[next] = at; len[next] = prev + 1; next++; }
+    at = start; prev = n - start;
+    bits = next >= 2047 ? 12 : next >= 1023 ? 11 : next >= 511 ? 10 : 9;
+  }
+  return out;
+}
+async function readTiff(buf) {
+  const v = new DataView(buf), le = v.getUint16(0) === 0x4949, big = v.getUint16(2, le) === 43; if (!le && v.getUint16(0) !== 0x4d4d) throw Error('Not a TIFF file');
+  const size = { 1: 1, 3: 2, 4: 4, 16: 8 }, num = (y, o) => y === 1 ? v.getUint8(o) : y === 3 ? v.getUint16(o, le) : y === 4 ? v.getUint32(o, le) : Number(v.getBigUint64(o, le)), T = {};
+  const at = big ? Number(v.getBigUint64(8, le)) : v.getUint32(4, le), cnt = big ? Number(v.getBigUint64(at, le)) : v.getUint16(at, le);
+  for (let i = 0; i < cnt; i++) {
+    const o = at + (big ? 8 + i * 20 : 2 + i * 12), y = v.getUint16(o + 2, le), n = big ? Number(v.getBigUint64(o + 4, le)) : v.getUint32(o + 4, le), sz = size[y]; if (!sz) continue;
+    const inl = o + (big ? 12 : 8), p = n * sz <= (big ? 8 : 4) ? inl : big ? Number(v.getBigUint64(inl, le)) : v.getUint32(inl, le); T[v.getUint16(o, le)] = Array.from({ length: n }, (_, k) => num(y, p + k * sz));
+  }
+  const w = T[256][0], h = T[257][0], bps = T[258]?.[0] ?? 1, spp = T[277]?.[0] ?? 1, fmt = T[339]?.[0] ?? 1, comp = T[259]?.[0] ?? 1, pred = T[317]?.[0] ?? 1, B = bps / 8;
+  if (spp !== 1 || !((fmt === 3 && (bps === 32 || bps === 64)) || (fmt === 1 && (bps === 8 || bps === 16)))) throw Error(`Unsupported TIFF: ${spp} bands of ${bps} bits`);
+  const tiled = !!T[322], bw = tiled ? T[322][0] : w, bh = tiled ? T[323][0] : Math.min(h, T[278]?.[0] ?? h), offs = T[324] || T[273], lens = T[325] || T[279], across = Math.ceil(w / bw), data = new Float32Array(w * h);
+  for (let k = 0; k < offs.length; k++) {
+    const x0 = (k % across) * bw, y0 = Math.floor(k / across) * bh, rows = tiled ? bh : Math.min(bh, h - y0), need = bw * rows * B, raw = new Uint8Array(buf, offs[k], lens[k]); if (y0 >= h || !lens[k]) continue;
+    let u;
+    if (comp === 1) u = raw.slice(); else if (comp === 5) u = lzw(raw, need);
+    else if (comp === 8 || comp === 32946) u = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+    else throw Error(`Unsupported TIFF compression ${comp}. Save the mesh with LZW, Deflate or no compression.`);
+    if (pred === 3) { // floating-point predictor: bytes differenced, then grouped by significance
+      const row = new Uint8Array(bw * B); for (let y = 0; y < rows; y++) { const o = y * bw * B; for (let i = 1; i < bw * B; i++) u[o + i] += u[o + i - 1]; row.set(u.subarray(o, o + bw * B)); for (let i = 0; i < bw; i++) for (let c = 0; c < B; c++) u[o + i * B + (le ? B - 1 - c : c)] = row[c * bw + i]; }
+    }
+    const d = new DataView(u.buffer, u.byteOffset, u.byteLength), rd = fmt === 3 ? (B === 4 ? o => d.getFloat32(o, le) : o => d.getFloat64(o, le)) : B === 1 ? o => d.getUint8(o) : o => d.getUint16(o, le);
+    if (pred === 2) { // horizontal differencing on the integer view of each sample
+      for (let y = 0; y < rows; y++) for (let x = 1; x < bw; x++) { const o = (y * bw + x) * B; if (B === 1) u[o] += u[o - 1]; else if (B === 2) d.setUint16(o, d.getUint16(o, le) + d.getUint16(o - 2, le), le); else if (B === 4) d.setUint32(o, d.getUint32(o, le) + d.getUint32(o - 4, le), le); else d.setBigUint64(o, d.getBigUint64(o, le) + d.getBigUint64(o - 8, le), le); }
+    }
+    for (let y = 0; y < rows && y0 + y < h; y++) for (let x = 0; x < bw && x0 + x < w; x++) data[(y0 + y) * w + x0 + x] = rd((y * bw + x) * B);
+  }
+  return { w, h, data };
+}
 /** tifxyz folder: x.tif, y.tif, z.tif, meta.json, given as {name: ArrayBuffer} */
 async function tifxyz(files) {
-  const T = await (lib.tif ??= import(CDN + 'geotiff@2.1.3/+esm')), meta = JSON.parse(new TextDecoder().decode(files['meta.json']));
-  let w, h; const [x, y, z] = await Promise.all(['x', 'y', 'z'].map(async c => { const im = await (await T.fromArrayBuffer(files[c + '.tif'])).getImage(); w = im.getWidth(); h = im.getHeight(); return Float32Array.from((await im.readRasters())[0]); }));
-  const s = new Sheet(meta.name || meta.uuid || 'tifxyz', x, y, z, w, h, 1 / (Array.isArray(meta.scale) ? meta.scale[0] : meta.scale || .05));
+  const meta = JSON.parse(new TextDecoder().decode(files['meta.json'])), [x, y, z] = await Promise.all(['x', 'y', 'z'].map(c => readTiff(files[c + '.tif'])));
+  if (x.w !== y.w || x.w !== z.w || x.h !== y.h || x.h !== z.h) throw Error('x.tif, y.tif and z.tif have different sizes');
+  const s = new Sheet(meta.name || meta.uuid || 'tifxyz', x.data, y.data, z.data, x.w, x.h, 1 / (Array.isArray(meta.scale) ? meta.scale[0] : meta.scale || .05));
   s.meta = meta; return s;
 }
 async function tifxyzFromUrl(base) {
@@ -293,8 +357,10 @@ function toFloatGraph(buf) {
   const outs = new Set(gf.filter(x => x.f === 12).map(x => str(fields(x.a, x.b).find(y => y.f === 1)))), prod = new Map(nodes.flatMap(n => n.out.map(o => [o, n])));
   const alias = new Map(), drop = new Set(), ident = new Map(), byField = new Map(nodes.map(n => [n.x, n]));
   for (const n of nodes) if (n.op === 'DequantizeLinear') { const q = prod.get(n.in[0]); if (q?.op === 'QuantizeLinear') { drop.add(n).add(q); outs.has(n.out[0]) ? ident.set(n, q.in[0]) : alias.set(n.out[0], q.in[0]); } }
-  const real = s => { while (alias.has(s)) s = alias.get(s); return s; }, parts = [];
+  const real = s => { while (alias.has(s)) s = alias.get(s); return s; }, parts = [], used = new Set();
+  for (const n of nodes) if (!drop.has(n) && n.op !== 'DequantizeLinear') n.in.forEach(i => used.add(real(i))); else if (ident.has(n)) used.add(real(ident.get(n)));
   for (const x of gf) {
+    if (x.f === 5 && !used.has(str(fields(x.a, x.b).find(y => y.f === 8)))) continue;
     const n = x.f === 1 && byField.get(x);
     if (!n) { parts.push(u.subarray(x.st, x.en)); continue; }
     if (drop.has(n)) { if (ident.has(n)) parts.push(fld(1, cat([fld(1, txt(real(ident.get(n)))), fld(2, txt(n.out[0])), fld(4, txt('Identity'))]))); continue; }
@@ -311,12 +377,14 @@ function toFloatGraph(buf) {
 }
 const sessions = {};
 let gpu = Promise.resolve();
-function loadModel(name) {
+function loadModel(name, onProgress) {
   return sessions[name] ??= (async () => {
     if (!navigator.gpu) throw Error('This browser has no WebGPU. Use a current Chrome or Edge.');
-    const o = await (lib.ort ??= import(ORT + 'ort.webgpu.min.mjs')); o.env.wasm.wasmPaths = ORT; o.env.wasm.numThreads = 1; lib.O = o;
+    const o = await (lib.ort ??= import(ORT + 'ort.webgpu.min.mjs')); o.env.wasm.wasmPaths = ORT; o.env.wasm.numThreads = 1; o.env.logLevel = 'error'; lib.O = o;
     const r = await fetch(ONNX + MODELS[name].file); if (!r.ok) throw Error('Model download failed: HTTP ' + r.status);
-    return o.InferenceSession.create(toFloatGraph(await r.arrayBuffer()), { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' });
+    const total = +r.headers.get('content-length') || 38e6, bits = [], rd = r.body.getReader(); let n = 0;
+    for (;;) { const { done, value } = await rd.read(); if (done) break; bits.push(value); n += value.length; onProgress?.(Math.min(1, n / total)); }
+    return o.InferenceSession.create(toFloatGraph(await new Blob(bits).arrayBuffer()), { executionProviders: ['webgpu'], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
   })().catch(e => { delete sessions[name]; throw e; });
 }
 /** The team's robust-MAD normalisation (1st-99th percentile clip, median, 1.4826 MAD), via a 256-bin histogram. */
@@ -361,10 +429,36 @@ async function detect(V, sheet, { model = 'argus-v3', stride = 128, shifts = [0]
   await Promise.all(Array.from({ length: ahead }, work));
   return finish(res);
 }
+/** Pearson correlation between our ink maps (0-255) and a published one on the same grid, over pixels we have read: [mesh order, flipped]. */
+const agreement = (r, T) => [0, 1].map(k => {
+  let n = 0, a = 0, b = 0, aa = 0, bb = 0, ab = 0; const W = Math.min(r.W, T.w), H = Math.min(r.H, T.h);
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) { const i = y * r.W + x; if (!r.wt[i]) continue; const u = r.ink[k][i], v = T.data[y * T.w + x]; n++; a += u; b += v; aa += u * u; bb += v * v; ab += u * v; }
+  return (ab / n - a / n * b / n) / Math.sqrt((aa / n - (a / n) ** 2) * (bb / n - (b / n) ** 2));
+});
 function finish(r) {
   let n = 0; const c = [0, 0]; r.ink = r.sum.map((s, k) => { const p = new Uint8Array(s.length); for (let i = 0; i < p.length; i++) if (r.wt[i]) { const v = s[i] / r.wt[i]; p[i] = Math.round(v * 255); if (v > .7) c[k]++; if (!k) n++; } return p; });
   r.pixels = n; r.score = c.map(v => n ? v / n : 0); return r;
 }
+
+/* ---------- segments the project publishes in the bucket ---------- */
+const published = {
+  async scrolls() {
+    const all = (await list('')).dirs.filter(d => d.startsWith('PHerc')), has = await Promise.all(all.map(d => limit(() => retry(() => list(d + 'segments/')))));
+    return all.map((d, i) => [d.slice(0, -1), has[i].dirs.length]).filter(q => q[1]);
+  },
+  /** Segments with a mesh on a 7-11 um volume that has a compressed copy: {id, mesh, maps}, where maps[model] links the published ink map on the same volume. */
+  async segments(scroll) {
+    const [{ dirs }, v] = await Promise.all([list(scroll + '/segments/'), list(scroll + '/volumes/')]), fast = new Set(v.dirs.filter(d => d.includes('vcd3d')).map(d => d.split('/')[2].slice(0, 14)));
+    const out = await Promise.all(dirs.map(async d => {
+      const [m, f] = await Promise.all(['mesh/', 'ink-detection/'].map(x => limit(() => retry(() => list(d + x))))), um = q => +(q.match(/([\d.]+)um/) || [])[1];
+      const mesh = m.dirs.find(q => um(q.slice(d.length)) > 7 && um(q.slice(d.length)) < 11 && fast.has((q.match(/-on-(\d{14})/) || [])[1])); if (!mesh) return null;
+      const vol = mesh.match(/-on-(\d{14})/)[1], maps = {};
+      for (const k in MODELS) { const q = f.files.find(q => q.includes(vol) && q.endsWith('.tif') && q.includes(k === 'ink-9um' ? 'ink9um' : k)); if (q) maps[k] = `${HOSTS[0]}/${q}`; }
+      return { id: d.split('/')[2], mesh: `${HOSTS[0]}/${mesh}`, maps };
+    }));
+    return out.filter(Boolean);
+  },
+};
 
 /* ---------- geometry helpers ---------- */
 /** Least-squares scroll axis from sheet normals: every sheet should face it. Returns z => [x, y]. */
@@ -382,5 +476,5 @@ function fitAxis(rows) {
 /** One-sided binomial tail P(X >= k | n, 1/2). */
 function binomTail(k, n) { let lf = [0]; for (let i = 1; i <= n; i++) lf[i] = lf[i - 1] + Math.log(i); let p = 0; for (let i = k; i <= n; i++) p += Math.exp(lf[n] - lf[i] - lf[n - i] - n * Math.LN2); return Math.min(1, p); }
 
-window.InkCore = { Volume, Sheet, Atlas, tifxyz, tifxyzFromUrl, detect, finish, loadModel, fitAxis, binomTail, list, stats, MODELS, HOSTS, TILE, _toFloatGraph: toFloatGraph, _normalise: normalise };
+window.InkCore = { Volume, Sheet, Atlas, readTiff, tifxyz, tifxyzFromUrl, detect, finish, agreement, loadModel, published, fitAxis, binomTail, list, stats, MODELS, HOSTS, TILE, _toFloatGraph: toFloatGraph, _normalise: normalise };
 })();
