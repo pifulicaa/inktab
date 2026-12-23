@@ -33,7 +33,7 @@ document.body.replaceChildren(
     ui.lFile = field('file', $('input', { type: 'file', multiple: true, accept: '.tif,.json' }), 'x.tif, y.tif, z.tif, meta.json'),
     ui.lVol = field('vol', $('input', { type: 'text', placeholder: 'found in the link', size: 16 }), 'Scroll, if not in the link'),
     field('model', $('select', {}, ...Object.entries(C.MODELS).map(([k, m]) => opt(k, m.label))), 'Ink model'),
-    field('depth', $('select', {}, opt('0', 'One depth window'), opt('-2,0,2', 'Average three (3× slower)')), 'Depth'),
+    field('depth', $('select', {}, opt('0', 'One depth, fastest'), opt('-4,-2,0,2,4', 'Five depths, 5× slower'), opt('-6,-4,-2,0,2,4,6', 'Seven, for rough meshes, 7× slower')), 'Depth'),
     ui.go = $('button', { className: 'go', textContent: 'Find ink', disabled: true }), ui.stop = $('button', { textContent: 'Stop', disabled: true }), ui.csv = $('button', { textContent: 'Save scores (CSV)', disabled: true }),
     ui.png = $('button', { textContent: 'Save ink map (PNG)', hidden: true })),
   ui.status = $('div', { id: 'status', role: 'status' }), ui.verdict = $('section', { id: 'verdict' }), ui.grid = $('main', { id: 'grid' }));
@@ -116,6 +116,7 @@ const fileName = (r, flip) => `${r.id.replace(/[^\w.-]+/g, '_')}_${ui.model.valu
 
 const short = link => decodeURIComponent(link).split('/').slice(-2).join(' ');
 async function run() {
+  if (ctl) return;
   ctl = new AbortController(); ui.go.disabled = true; ui.stop.disabled = false; ui.csv.disabled = true; ui.png.hidden = true; results = []; ui.grid.replaceChildren(); verdict();
   const t0 = performance.now(), b0 = C.stats.bytes, opts = { model: ui.model.value, shifts: ui.depth.value.split(',').map(Number), signal: ctl.signal };
   try {
@@ -146,9 +147,9 @@ async function run() {
         const at = next, job = jobs[next++]; let c;
         try {
           const sheet = await job();
-          if (!big) sheet.faceAxis(axis ? axis(sheet.mean[2]) : [volume.shape[2] / 2, volume.shape[1] / 2]); sheet.signRun = sheet.sign; c = card(sheet, big, map);
+          if (!big) sheet.faceAxis(axis ? axis(sheet.mean[2]) : [volume.shape[2] / 2, volume.shape[1] / 2]); sheet.signRun = sheet.sign; c = card(sheet, big, map); if (big) tick(', streaming the first tiles');
           const r = await C.detect(sheet.volume || volume, sheet, { ...opts, ahead: big ? 8 : 4, onTile: q => { c.info.textContent = `${q.done} of ${q.total} tiles`; c.draw(q); tick(big ? `, ${q.done} of ${q.total} tiles` : ''); } });
-          Object.assign(r, { sheet, card: c, big, fwd: r.score[0], rev: r.score[1] }); c.draw(r, true); results.push(r); if (map) { const t = await map; if (t) r.match = C.agreement(r, t); } label(r); r.vol = (sheet.volume || volume).name; if (many) await pack(r); ui.csv.disabled = false; if (!big) { reface(); verdict(); }
+          Object.assign(r, { sheet, card: c, big, fwd: r.score[0], rev: r.score[1] }); c.draw(r, true); results.push(r); if (map) { const t = await map; if (t) r.match = C.agreement(r, t); } label(r); if (big) { const k = r.match ? r.match[1] > r.match[0] : r.rev > r.fwd, d = c.el.querySelectorAll('.trio > div'); d[1].style.order = k ? 3 : 1; d[2].style.order = k ? 1 : 3; if (d[3]) d[3].style.order = 2; } r.vol = (sheet.volume || volume).name; if (many) await pack(r); ui.csv.disabled = false; if (!big) { reface(); verdict(); }
         } catch (e) { console.error(e); if (c) c.info.textContent = 'failed: ' + e.message; else if (many) { skipped++; ui.grid.append($('figure', { className: 'card big' }, $('figcaption', {}, $('span', { textContent: names[at] }), $('span', { className: 'tag', textContent: 'skipped: ' + e.message })))); } else throw e; }
         done++; tick();
       }

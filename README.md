@@ -2,9 +2,9 @@
 
 **Herculaneum ink detection in a browser tab.** Open the page, pick a published segment or paste a link to your own mesh, and press *Find ink*. There is no Python, CUDA or download step: CT streams from the open data bucket, the sheet is flattened in JavaScript, and the ink model runs on your own GPU through WebGPU.
 
-![PHerc. 358, published map above, InkTab below](docs/pherc0358_comparison.png)
+![InkTab after reading a published segment of PHerc. 211](docs/inktab.jpg)
 
-*PHerc. 358, mesh `PHerc0358_siteB_X5` and Reader V3, one pass. Above: the map published by the [Greek Library team](https://github.com/l-pommeret/PHerc0358-first-letters), who found and read these letters. Below: the same area from InkTab, with the same grey scale. Upper image by The Greek Library Team, CC BY-NC 4.0, cropped. Pearson r = 0.946 over 5.7 million unannotated pixels.*
+*A published segment of PHerc. 211, read on a laptop in under six minutes. Above: InkTab. Below: the map published by the Vesuvius Challenge (CC BY-NC 4.0), which the page loads for comparison. Pearson r = 0.949.*
 
 ## Does it give the same answer as the official pipeline?
 
@@ -55,17 +55,37 @@ You can repeat this yourself. Choose *Published segments*, pick one and press *F
 
 Paste a GitHub folder, for example `https://github.com/pscamillo/vesuvius-eligible-meshes/tree/main/meshes/PHerc0211`. InkTab reads the meshes one after another, keeps each full-size ink map as a PNG link, skips meshes that fail, and at the end sorts them by how one-sided the ink is. Keep the tab in front: browsers slow down hidden tabs.
 
+### Letters from PHerc. 358
+
+![PHerc. 358, published map above, InkTab below](docs/pherc0358_comparison.png)
+
+*PHerc. 358, mesh `PHerc0358_siteB_X5` and Reader V3, one pass. Above: the map published by the [Greek Library team](https://github.com/l-pommeret/PHerc0358-first-letters), who found and read these letters. Below: the same area from InkTab, with the same grey scale. Upper image by The Greek Library Team, CC BY-NC 4.0, cropped. Pearson r = 0.946 over 5.7 million unannotated pixels.*
+
 To repeat the picture above, choose *tifxyz from links*, pick Reader V3 and paste:
 
 ```
 https://raw.githubusercontent.com/l-pommeret/PHerc0358-first-letters/main/submissions/03_2026-11-11_X5/PHerc0358_siteB_X5.tifxyz
 ```
 
-![InkTab after reading 12 patches of PHerc. 841](docs/screenshot.jpg)
+Timings on a laptop with an Apple M3 Pro chip, one depth: a PHerc. 800 segment (2240 × 2160 px) took 80 seconds and 125 MB, the PHerc. 211 segment above (6000 × 1720 px) between 4.3 and 5.6 minutes and 305 MB. With other scans running, 16 ATLAS-15k patches took 154 seconds and 252 MB, and the PHerc. 358 mesh 8.4 minutes and 443 MB.
 
-*An ATLAS-15k run. The menu has gained entries since this picture was taken.*
+## Rough meshes: read more than one depth
 
-Timings on a laptop with an Apple M3 Pro chip, while other scans were running: 16 ATLAS-15k patches took 154 seconds and 252 MB, the PHerc. 358 mesh above 8.4 minutes and 443 MB, and the PHerc. 211 segment (6000 × 1720 px) 9.3 minutes and 305 MB.
+Automatic meshes drift a few voxels above or below the written surface, and the ink models see only 17 layers. Under *Depth*, InkTab can read each tile at five or seven depths, 2 voxels apart, and average the results. It is slower in proportion.
+
+I measured this on the three labelled PHerc. 841 segments, with the published meshes and with the same meshes pushed off the surface by smooth waves of known size. Mean ROC AUC over the supervision mask, Argus V3:
+
+| Mesh | 1 depth | 3 depths | 5 depths | 7 depths |
+|---|---|---|---|---|
+| As published | 0.873 | 0.877 | **0.880** | 0.878 |
+| 3 voxels RMS off | 0.851 | 0.858 | 0.863 | **0.865** |
+| 5 voxels RMS off | 0.804 | 0.825 | 0.835 | **0.843** |
+
+At 5 voxels, seven depths win back more than half of what the drift cost. On good meshes the gain is small and uneven: most of it comes from one segment, and segment 20260220214732 did not improve. Real drift is less tidy than these waves, so treat the table as a guide. Only tiles with labels were read, in the written layer order.
+
+In two 1500 px windows read with the released page in both layer orders, seven depths also cut the false ink in the wrong order, from 3.6% to 1.2% of the area and from 10.2% to 6.7%.
+
+Two other ideas were not worth adding. Averaging the four ink models gave 0.877 at best, against 0.873 for Argus V3 alone. Weighting depths by local contrast gave 0.853 on the 5-voxel case, only 0.01 above plain averaging.
 
 ## Every sheet is read twice
 
