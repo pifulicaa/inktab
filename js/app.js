@@ -58,6 +58,7 @@ const pickScroll = async () => {
 };
 ui.ss.onchange = () => pickScroll().catch(fail);
 ui.src.onchange = () => mode(true);
+ui.model.onchange = () => { const own = !!C.MODELS[ui.model.value].ownDepth; ui.depth.disabled = own; if (own) ui.depth.value = '0'; };
 
 /** Turn the sheet so the scroll's height runs up and the view is from the written side. ATLAS grids need it; tifxyz keeps its own layout. */
 function turn(sheet, keep) {
@@ -78,13 +79,13 @@ function paint(cv, r, kind, o) {
   }
   g.putImageData(im, 0, 0);
 }
-function card(sheet, big, map) {
+function card(sheet, big, map, other) {
   const cv = [0, 1, 2].map(() => $('canvas', { width: 4, height: 3 })), cap = $('span', { textContent: sheet.id }), info = $('span', { className: 'tag', textContent: 'waiting' });
   const names = big ? ['Papyrus surface (CT)', 'Ink, layers in mesh order', 'Ink, layers flipped'] : ['Papyrus surface (CT)', 'Ink, true layer order', 'Same model, layers reversed'];
   const el = $('figure', { className: 'card' + (big ? ' big' : '') }, $('div', { className: 'trio' }, ...cv.map((c, i) => { c.title = names[i]; c.setAttribute('role', 'img'); c.setAttribute('aria-label', names[i] + ', ' + sheet.id); return $('div', {}, c, $('span', { className: 'tag', textContent: names[i] })); })), $('figcaption', {}, cap, info));
   if (big) [...el.querySelectorAll('.trio > div')].forEach((d, i) => { d.style.order = [4, 1, 2][i]; }); // ink maps first
   if (map) { // the published map for the same model, same grid and same grey scale
-    const pv = $('canvas', { width: 4, height: 1 }), box = $('div', {}, pv, $('span', { className: 'tag', textContent: 'Published map, same model (Vesuvius Challenge)' })); box.style.order = 3; pv.setAttribute('role', 'img'); pv.setAttribute('aria-label', 'Published ink map of ' + sheet.id); el.firstChild.append(box);
+    const pv = $('canvas', { width: 4, height: 1 }), box = $('div', {}, pv, $('span', { className: 'tag', textContent: other ? `Published map by another model, ${C.MODELS[other].label} (Vesuvius Challenge)` : 'Published map, same model (Vesuvius Challenge)' })); box.style.order = 3; pv.setAttribute('role', 'img'); pv.setAttribute('aria-label', 'Published ink map of ' + sheet.id); el.firstChild.append(box);
     map.then(t => { if (!t) return box.remove(); pv.width = t.w; pv.height = t.h; const g = pv.getContext('2d'), im = g.createImageData(t.w, t.h), d = new Uint32Array(im.data.buffer); for (let i = 0; i < d.length; i++) { const v = 235 - 235 * Math.min(1, Math.max(0, (t.data[i] / 255 - .25) / .55)); d[i] = 0xff000000 | (v << 16) | (v << 8) | v; } g.putImageData(im, 0, 0); });
   }
   ui.grid.append(el); let last = 0;
@@ -120,8 +121,8 @@ async function run() {
   ctl = new AbortController(); ui.go.disabled = true; ui.stop.disabled = false; ui.csv.disabled = true; ui.png.hidden = true; results = []; ui.grid.replaceChildren(); verdict();
   const t0 = performance.now(), b0 = C.stats.bytes, opts = { model: ui.model.value, shifts: ui.depth.value.split(',').map(Number), signal: ctl.signal };
   try {
-    say('Loading the ink model…'); await C.loadModel(opts.model, p => say(p < 1 ? `Loading the ink model… ${Math.round(38 * p)} of 38 MB, first time only` : 'Preparing the ink model for your GPU…'));
-    say(ui.src.value === 'atlas' ? 'Fetching the first patches… the first ones take longest' : 'Looking for meshes…'); let jobs, map, names, big = false, skipped = 0;
+    say('Loading the ink model…'); const size = C.MODELS[opts.model].mb || 38; await C.loadModel(opts.model, p => say(p < 1 ? `Loading the ink model… ${Math.round(size * p)} of ${size} MB` : 'Preparing the ink model for your GPU…'));
+    say(ui.src.value === 'atlas' ? 'Fetching the first patches… the first ones take longest' : 'Looking for meshes…'); let jobs, map, other, names, big = false, skipped = 0;
     if (ui.src.value === 'atlas') {
       const rows = atlas.rows.filter(r => r.scroll === ui.scroll.value).sort((a, b) => a.centre[2] - b.centre[2]), n = Math.min(rows.length, Math.max(1, +ui.count.value || 24));
       volume = await openVolume(ui.scroll.value, rows[0].volume); jobs = Array.from({ length: n }, (_, i) => () => atlas.sheet(rows[Math.floor(i * rows.length / n)]));
@@ -134,7 +135,7 @@ async function run() {
       };
       names = links?.map(short); if (links) jobs = links.map(link => async () => {
         const s = await C.tifxyzFromUrl(link);
-        if (pub) { s.id = pub.id; const u = pub.maps[opts.model]; map = !u || s.W * s.H > 6e7 ? null : fetch(u).then(q => q.arrayBuffer()).then(C.readTiff).catch(e => (console.error(e), null)); }
+        if (pub) { s.id = pub.id; other = pub.maps[opts.model] ? null : 'argus-v3'; const u = pub.maps[other || opts.model]; map = !u || s.W * s.H > 6e7 ? null : fetch(u).then(q => q.arrayBuffer()).then(C.readTiff).catch(e => (console.error(e), null)); }
         else if (links.length > 1) s.id = short(link);
         return place(s, link);
       });
@@ -147,9 +148,9 @@ async function run() {
         const at = next, job = jobs[next++]; let c;
         try {
           const sheet = await job();
-          if (!big) sheet.faceAxis(axis ? axis(sheet.mean[2]) : [volume.shape[2] / 2, volume.shape[1] / 2]); sheet.signRun = sheet.sign; c = card(sheet, big, map); if (big) tick(', streaming the first tiles');
-          const r = await C.detect(sheet.volume || volume, sheet, { ...opts, ahead: big ? 8 : 4, onTile: q => { c.info.textContent = `${q.done} of ${q.total} tiles`; c.draw(q); tick(big ? `, ${q.done} of ${q.total} tiles` : ''); } });
-          Object.assign(r, { sheet, card: c, big, fwd: r.score[0], rev: r.score[1] }); c.draw(r, true); results.push(r); if (map) { const t = await map; if (t) r.match = C.agreement(r, t); } label(r); if (big) { const k = r.match ? r.match[1] > r.match[0] : r.rev > r.fwd, d = c.el.querySelectorAll('.trio > div'); d[1].style.order = k ? 3 : 1; d[2].style.order = k ? 1 : 3; if (d[3]) d[3].style.order = 2; } r.vol = (sheet.volume || volume).name; if (many) await pack(r); ui.csv.disabled = false; if (!big) { reface(); verdict(); }
+          if (!big) sheet.faceAxis(axis ? axis(sheet.mean[2]) : [volume.shape[2] / 2, volume.shape[1] / 2]); sheet.signRun = sheet.sign; c = card(sheet, big, map, other); if (big) tick(', streaming the first tiles');
+          const r = await C.detect(sheet.volume || volume, sheet, { ...opts, ahead: C.MODELS[opts.model].ownDepth ? 2 : big ? 8 : 4, onTile: q => { c.info.textContent = `${q.done} of ${q.total} tiles`; c.draw(q); tick(big ? `, ${q.done} of ${q.total} tiles` : ''); } });
+          Object.assign(r, { sheet, card: c, big, fwd: r.score[0], rev: r.score[1] }); c.draw(r, true); results.push(r); if (map && !other) { const t = await map; if (t) r.match = C.agreement(r, t); } label(r); if (big) { const k = r.match ? r.match[1] > r.match[0] : r.rev > r.fwd, d = c.el.querySelectorAll('.trio > div'); d[1].style.order = k ? 3 : 1; d[2].style.order = k ? 1 : 3; if (d[3]) d[3].style.order = 2; } r.vol = (sheet.volume || volume).name; if (many) await pack(r); ui.csv.disabled = false; if (!big) { reface(); verdict(); }
         } catch (e) { console.error(e); if (c) c.info.textContent = 'failed: ' + e.message; else if (many) { skipped++; ui.grid.append($('figure', { className: 'card big' }, $('figcaption', {}, $('span', { textContent: names[at] }), $('span', { className: 'tag', textContent: 'skipped: ' + e.message })))); } else throw e; }
         done++; tick();
       }

@@ -18,6 +18,8 @@ const MODELS = {
   'reader-v3': { file: 'reader_v3_int8_qdq.onnx', label: 'Reader V3' },
   'reader-v4': { file: 'reader_v4_int8_qdq.onnx', label: 'Reader V4' },
   'ink-9um': { file: 'ink_9um_int8_qdq.onnx', label: 'ink_9um (team)' },
+  // Domenico Russo's file, read straight from his page at a fixed version and checked by its fingerprint. The graph in v5/ holds no weights.
+  'reader-v5': { label: 'Reader V5 (finds the depth itself, about 10× slower)', url: 'https://huggingface.co/domenicor046/reader-v5/resolve/187f7bd61d9597a01e5e46740da8bcdc55d49b6c/reader-v5.pt', sha256: 'f0b95b10be83ffdfc92005646b268266768b5b466205a4969b3ea9554d8ef826', mb: 129, tile: 384, depth: 21, stride: 192, ownDepth: true },
 };
 const DEPTH = 17, TILE = 256;
 const stats = { bytes: 0, requests: 0, tiles: 0 };
@@ -400,11 +402,22 @@ function loadModel(name, onProgress) {
   return sessions[name] ??= (async () => {
     if (!navigator.gpu) throw Error('This browser has no WebGPU. Use a current Chrome or Edge.');
     const o = await (lib.ort ??= import(ORT + 'ort.webgpu.min.mjs')); o.env.wasm.wasmPaths = ORT; o.env.wasm.numThreads = 1; o.env.logLevel = 'error'; lib.O = o;
-    const r = await fetch(ONNX + MODELS[name].file); if (!r.ok) throw Error('Model download failed: HTTP ' + r.status);
+    const M = MODELS[name], r = await fetch(M.url || ONNX + M.file); if (!r.ok) throw Error('Model download failed: HTTP ' + r.status);
     const total = +r.headers.get('content-length') || 38e6, bits = [], rd = r.body.getReader(); let n = 0;
     for (;;) { const { done, value } = await rd.read(); if (done) break; bits.push(value); n += value.length; onProgress?.(Math.min(1, n / total)); }
-    return o.InferenceSession.create(toFloatGraph(await new Blob(bits).arrayBuffer()), { executionProviders: ['webgpu'], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
+    const file = await new Blob(bits).arrayBuffer(), v5 = M.url && await readerV5(file, M);
+    if (v5) M.priors = v5.priors;
+    const ses = await o.InferenceSession.create(v5 ? v5.model : toFloatGraph(file), { executionProviders: ['webgpu'], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
+    // a crashed or overloaded graphics card never answers, so turn its loss into an error the page can show
+    lib.lost ??= Promise.resolve(o.env.webgpu.device).then(d => d.lost).then(() => { throw Error('The graphics card stopped responding, probably out of memory. Reload the page and try a smaller model.'); }); lib.lost.catch(() => {});
+    return ses;
   })().catch(e => { delete sessions[name]; throw e; });
+}
+async function readerV5(file, M) {
+  const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', file))].map(b => b.toString(16).padStart(2, '0')).join(''); if (hex !== M.sha256) throw Error('The Reader V5 file is not the published one. Reload the page to try again.');
+  const get = async f => { const r = await fetch('v5/' + f); if (!r.ok) throw Error(`HTTP ${r.status} for ${f}`); return r; }, [g, slots] = await Promise.all([get('graph.bin').then(r => r.arrayBuffer()), get('slots.json').then(r => r.json())]);
+  const graph = new Uint8Array(await new Response(new Blob([g]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  return window.ReaderV5.build(new Uint8Array(file), graph, slots);
 }
 /** The team's robust-MAD normalisation (1st-99th percentile clip, median, 1.4826 MAD), via a 256-bin histogram. */
 function normalise(u) {
@@ -415,17 +428,19 @@ function normalise(u) {
   const dev = seq.map(i => Math.abs(cl(i) - med)), mad = 1.4826 * pct(.5, seq.slice().sort((a, b) => dev[a] - dev[b]), dev), s = mad > 1e-6 ? mad : 1;
   const lut = Float32Array.from(seq, i => (cl(i) - med) / s), o = new Float32Array(n); for (let i = 0; i < n; i++) o[i] = lut[u[i]]; return o;
 }
-const flipDepth = (v, S) => { const o = new Uint8Array(v.length); for (let d = 0; d < DEPTH; d++) o.set(v.subarray(d * S * S, (d + 1) * S * S), (DEPTH - 1 - d) * S * S); return o; };
+const flipDepth = (v, S) => { const o = new Uint8Array(v.length), D = v.length / (S * S); for (let d = 0; d < D; d++) o.set(v.subarray(d * S * S, (d + 1) * S * S), (D - 1 - d) * S * S); return o; };
 async function runTile(name, vol) {
-  const s = await loadModel(name), x = normalise(vol), run = gpu.then(async () => {
-    const t = new lib.O.Tensor('float32', x, [1, 1, DEPTH, TILE, TILE]), r = await s.run({ [s.inputNames[0]]: t }), k = r[s.outputNames[0]], d = await k.getData(); k.dispose?.(); return d;
+  const M = MODELS[name], s = await loadModel(name), sure = p => Promise.race([p, lib.lost]), x = M.ownDepth ? window.ReaderV5.normalise(vol) : normalise(vol), run = gpu.then(async () => {
+    if (M.ownDepth) { const T = (d, k) => new lib.O.Tensor('float32', d, k), r = await sure(s.run({ ct: T(x, [M.depth, 1, M.tile, M.tile]), prior_v: T(M.priors[0].slice(), [13, 1, 1, 1]), prior_p: T(M.priors[1].slice(), [13, 1, 1, 1]) })), d = await sure(r.ink.getData()); r.ink.dispose?.(); r.offset.dispose?.(); return d; }
+    const t = new lib.O.Tensor('float32', x, [1, 1, DEPTH, TILE, TILE]), r = await sure(s.run({ [s.inputNames[0]]: t })), k = r[s.outputNames[0]], d = await sure(k.getData()); k.dispose?.(); return d;
   });
   gpu = run.catch(() => {}); stats.tiles++; return run;
 }
 const hann = Float32Array.from({ length: TILE }, (_, i) => Math.max(.03, .5 - .5 * Math.cos(2 * Math.PI * i / (TILE - 1))));
 
 /** Run the model over a sheet in both layer orders. Calls onTile after each tile so a view can update. */
-async function detect(V, sheet, { model = 'argus-v3', stride = 128, shifts = [0], signal, onTile, ahead = 6 } = {}) {
+async function detect(V, sheet, { model = 'argus-v3',  shifts = [0], signal, onTile, ahead = 6 } = {}) {
+  const M = MODELS[model], TILE = M.tile || 256, DEPTH = M.depth || 17, stride = M.stride || 128, win = M.ownDepth ? window.ReaderV5.blend() : hann; if (M.ownDepth) shifts = [0];
   const { W, H } = sheet, L = W * H, sum = [new Float32Array(L), new Float32Array(L)], wt = new Float32Array(L), ct = new Uint8Array(L), mask = new Uint8Array(L);
   const at = n => { const a = []; for (let p = 0; p + TILE < n; p += stride) a.push(p); a.push(Math.max(0, n - TILE)); return [...new Set(a)]; };
   const todo = at(H).flatMap(y => at(W).map(x => [x, y])), res = { id: sheet.id, W, H, sum, wt, ct, mask, total: todo.length, done: 0 };
@@ -438,8 +453,8 @@ async function detect(V, sheet, { model = 'argus-v3', stride = 128, shifts = [0]
         const t = await sheet.tile(V, x0, y0, TILE, DEPTH, shift); if (!t.n) break;
         const [a, b] = await Promise.all([runTile(model, t.vol), runTile(model, flipDepth(t.vol, TILE))]);
         for (let y = 0; y < TILE && y0 + y < H; y++) for (let x = 0; x < TILE && x0 + x < W; x++) {
-          const i = y * TILE + x; if (!t.mask[i]) continue; const o = (y0 + y) * W + x0 + x, w = hann[y] * hann[x];
-          sum[0][o] += w / (1 + Math.exp(-a[i])); sum[1][o] += w / (1 + Math.exp(-b[i])); wt[o] += w; mask[o] = 1; if (!shift) ct[o] = t.vol[8 * TILE * TILE + i];
+          const i = y * TILE + x; if (!t.mask[i]) continue; const o = (y0 + y) * W + x0 + x, w = win[y] * win[x];
+          sum[0][o] += w / (1 + Math.exp(-a[i])); sum[1][o] += w / (1 + Math.exp(-b[i])); wt[o] += w; mask[o] = 1; if (!shift) ct[o] = t.vol[(DEPTH >> 1) * TILE * TILE + i];
         }
       }
       res.done++; onTile?.(res);
@@ -472,7 +487,7 @@ const published = {
       const [m, f] = await Promise.all(['mesh/', 'ink-detection/'].map(x => limit(() => retry(() => list(d + x))))), um = q => +(q.match(/([\d.]+)um/) || [])[1];
       const mesh = m.dirs.find(q => um(q.slice(d.length)) > 7 && um(q.slice(d.length)) < 11 && fast.has((q.match(/-on-(\d{14})/) || [])[1])); if (!mesh) return null;
       const vol = mesh.match(/-on-(\d{14})/)[1], maps = {};
-      for (const k in MODELS) { const q = f.files.find(q => q.includes(vol) && q.endsWith('.tif') && q.includes(k === 'ink-9um' ? 'ink9um' : k)); if (q) maps[k] = `${HOSTS[0]}/${q}`; }
+      for (const k in MODELS) if (MODELS[k].file) { const q = f.files.find(q => q.includes(vol) && q.endsWith('.tif') && q.includes(k === 'ink-9um' ? 'ink9um' : k)); if (q) maps[k] = `${HOSTS[0]}/${q}`; }
       return { id: d.split('/')[2], mesh: `${HOSTS[0]}/${mesh}`, maps };
     }));
     return out.filter(Boolean);
