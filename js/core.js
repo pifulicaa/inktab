@@ -18,6 +18,8 @@ const MODELS = {
   'reader-v3': { file: 'reader_v3_int8_qdq.onnx', label: 'Reader V3' },
   'reader-v4': { file: 'reader_v4_int8_qdq.onnx', label: 'Reader V4' },
   'ink-9um': { file: 'ink_9um_int8_qdq.onnx', label: 'ink_9um (team)' },
+  // two planar nets and the mean of their logits in one file, MIT, from the author's page
+  'kalamos-s': { label: 'KALAMOS S', url: 'https://huggingface.co/andreashad/kalamos-s/resolve/main/kalamos_s_int8.onnx', mb: 70 },
   // Domenico Russo's file, read straight from his page at a fixed version and checked by its fingerprint. The graph in v5/ holds no weights.
   'reader-v5': { label: 'Reader V5 (finds the depth itself, about 10× slower)', url: 'https://huggingface.co/domenicor046/reader-v5/resolve/187f7bd61d9597a01e5e46740da8bcdc55d49b6c/reader-v5.pt', sha256: 'f0b95b10be83ffdfc92005646b268266768b5b466205a4969b3ea9554d8ef826', mb: 129, tile: 384, depth: 21, stride: 192, ownDepth: true },
 };
@@ -405,7 +407,7 @@ function loadModel(name, onProgress) {
     const M = MODELS[name], r = await fetch(M.url || ONNX + M.file); if (!r.ok) throw Error('Model download failed: HTTP ' + r.status);
     const total = +r.headers.get('content-length') || 38e6, bits = [], rd = r.body.getReader(); let n = 0;
     for (;;) { const { done, value } = await rd.read(); if (done) break; bits.push(value); n += value.length; onProgress?.(Math.min(1, n / total)); }
-    const file = await new Blob(bits).arrayBuffer(), v5 = M.url && await readerV5(file, M);
+    const file = await new Blob(bits).arrayBuffer(), v5 = M.ownDepth && await readerV5(file, M);
     if (v5) M.priors = v5.priors;
     const ses = await o.InferenceSession.create(v5 ? v5.model : toFloatGraph(file), { executionProviders: ['webgpu'], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
     // a crashed or overloaded graphics card never answers, so turn its loss into an error the page can show

@@ -144,6 +144,7 @@ I tested moving mesh points along their normals onto the project's m7 surface pr
 ## Models and data
 
 - Models: Argus V3 (ruiconte), Reader V3 and Reader V4 (DomRusso2), `ink_9um` (Vesuvius Challenge), all through vesuvius-lite-onnx by archie-fox (MIT).
+- [KALAMOS S](https://huggingface.co/andreashad/kalamos-s) (AndreasHad04, MIT): two planar nets in one int8 file of 70 MB, loaded from its author's page.
 - Reader V5 (DomRusso2): code MIT, weights CC BY-NC 4.0, loaded from its author's page. `v5/` holds the shape of the network, derived from that code, and no weights.
 - Surfaces: [ATLAS-15k](https://huggingface.co/datasets/Qualzz20/ATLAS-15k) by Qualzz20 (CC BY-NC 4.0).
 - CT, published segments, ink maps and labels: Vesuvius Challenge open data (CC BY-NC 4.0).
